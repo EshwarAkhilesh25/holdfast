@@ -1,0 +1,21 @@
+services:
+  database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: holdfast
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?copy .env.example to .env and choose a password}
+    volumes: ["database:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U holdfast"]
+      interval: 3s
+      retries: 20
+  shop:
+    build: .
+    depends_on:
+      database: { condition: service_healthy }
+    environment:
+      DB_URL: jdbc:postgresql://database:5432/holdfast
+      DB_PASSWORD: ${DB_PASSWORD}
+    ports: ["8080:8080"]
+volumes:
+  database:
