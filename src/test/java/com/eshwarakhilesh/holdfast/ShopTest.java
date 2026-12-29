@@ -30,6 +30,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import com.eshwarakhilesh.holdfast.accounts.AccountService;
 import com.eshwarakhilesh.holdfast.orders.Order;
+import com.eshwarakhilesh.holdfast.orders.OrderReader;
 import com.eshwarakhilesh.holdfast.orders.OrderService;
 import com.eshwarakhilesh.holdfast.orders.OrderService.Item;
 import com.eshwarakhilesh.holdfast.orders.OrderStatus;
@@ -44,6 +45,7 @@ import com.eshwarakhilesh.holdfast.stock.StockService;
 class ShopTest {
   @Autowired private StockService stock;
   @Autowired private OrderService orders;
+  @Autowired private OrderReader reader;
   @Autowired private PaymentService payments;
   @Autowired private AccountService accounts;
   @Autowired private JdbcClient db;
@@ -54,10 +56,11 @@ class ShopTest {
 
   @BeforeEach
   void setUp() {
-    db.sql("truncate accounts, products cascade").update();
+    db.sql("truncate accounts, products, outbox, handled_events, failed_events cascade").update();
     clock.offset = Duration.ZERO;
     gateway.failNext = false;
     gateway.charges.clear();
+    gateway.refunds.clear();
     customer = accounts.register(UUID.randomUUID() + "@example.com", "Asha", "long-enough");
   }
 
@@ -68,10 +71,11 @@ class ShopTest {
         db.sql(
                 """
                 select count(*) from (
-                  select p.id from products p left join stock_movements m on m.product_id = p.id
-                  group by p.id
-                  having p.on_hand <> coalesce(sum(m.on_hand_change), 0)
-                    or p.held <> coalesce(sum(m.held_change), 0)) mismatch
+                  select 1 from stock s left join stock_movements m
+                    on m.product_id = s.product_id and m.warehouse = s.warehouse
+                  group by s.product_id, s.warehouse
+                  having s.on_hand <> coalesce(sum(m.on_hand_change), 0)
+                    or s.held <> coalesce(sum(m.held_change), 0)) mismatch
                 """)
             .query(Long.class)
             .single();
@@ -104,6 +108,7 @@ class ShopTest {
                         orders.place(
                             customer,
                             UUID.randomUUID().toString(),
+                            "Pune",
                             Math.random() < 0.5 ? ab : ba)));
 
     assertThat(results).doesNotContain(false);
@@ -119,13 +124,14 @@ class ShopTest {
                 orders.place(
                     customer,
                     "key",
+                    "Pune",
                     List.of(new Item(plenty.id(), 1), new Item(soldOut.id(), 1))))
         .isInstanceOf(ShopException.class)
         .hasMessageContaining("sold out");
 
-    assertThat(stock.get(plenty.id()).held()).isZero();
+    assertThat(stock.get(plenty.id()).getHeld()).isZero();
     // The key is free again, because the failed order left nothing behind.
-    assertThat(orders.place(customer, "key", List.of(new Item(plenty.id(), 1)))).isNotNull();
+    assertThat(orders.place(customer, "key", "Pune", List.of(new Item(plenty.id(), 1)))).isNotNull();
   }
 
   @Test
@@ -133,12 +139,13 @@ class ShopTest {
     Product product = product(50);
     List<Item> items = List.of(new Item(product.id(), 2));
 
-    List<UUID> ids = together(20, () -> orders.place(customer, "one-click", items).id());
+    List<UUID> ids = together(20, () -> orders.place(customer, "one-click", "Pune", items).id());
 
     assertThat(Set.copyOf(ids)).hasSize(1);
-    assertThat(stock.get(product.id()).held()).isEqualTo(2);
+    assertThat(stock.get(product.id()).getHeld()).isEqualTo(2);
     assertThatThrownBy(
-            () -> orders.place(customer, "one-click", List.of(new Item(product.id(), 3))))
+            () -> orders.place(
+                    customer, "one-click", "Pune", List.of(new Item(product.id(), 3))))
         .hasMessageContaining("different order");
   }
 
@@ -150,7 +157,7 @@ class ShopTest {
 
     assertThat(results.stream().filter(ok -> ok)).hasSize(1);
     assertThat(gateway.charges).hasSize(1);
-    assertThat(orders.get(order.id()).status()).isEqualTo(OrderStatus.PAID);
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.PAID);
   }
 
   @Test
@@ -158,7 +165,7 @@ class ShopTest {
     Order order = order(product(5), 1);
     gateway.failNext = true;
     pay(order, "card");
-    assertThat(orders.get(order.id()).status()).isEqualTo(OrderStatus.PAYING);
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.PAYING);
     assertThat(payments.finishInterrupted()).isZero();
 
     // Long past the hold time, but an order being paid must not expire.
@@ -166,7 +173,7 @@ class ShopTest {
     assertThat(orders.expireOverdue()).isZero();
     assertThat(payments.finishInterrupted()).isEqualTo(1);
 
-    assertThat(orders.get(order.id()).status()).isEqualTo(OrderStatus.PAID);
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.PAID);
     assertThat(gateway.charges).hasSize(1);
   }
 
@@ -175,10 +182,10 @@ class ShopTest {
     Order order = order(product(5), 1);
 
     assertThatThrownBy(() -> pay(order, "declined-card")).hasMessageContaining("declined");
-    assertThat(orders.get(order.id()).status()).isEqualTo(OrderStatus.HELD);
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.HELD);
     pay(order, "card");
 
-    assertThat(orders.get(order.id()).status()).isEqualTo(OrderStatus.PAID);
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.PAID);
   }
 
   @Test
@@ -221,8 +228,8 @@ class ShopTest {
         expired.get();
         OrderStatus status = paid.get() ? OrderStatus.PAID : OrderStatus.EXPIRED;
         orders.expireOverdue();
-        assertThat(orders.get(order.id()).status()).isEqualTo(status);
-        assertThat(stock.get(product.id()).held()).isEqualTo(status == OrderStatus.PAID ? 1 : 0);
+        assertThat(reader.get(order.id()).status()).isEqualTo(status);
+        assertThat(stock.get(product.id()).getHeld()).isEqualTo(status == OrderStatus.PAID ? 1 : 0);
       }
     }
   }
@@ -231,16 +238,109 @@ class ShopTest {
   void shippingTakesTheItemsOffTheShelf() {
     Product product = product(5);
     Order order = order(product, 2);
-    assertThatThrownBy(() -> orders.ship(order.id())).hasMessageContaining("paid");
+    assertThatThrownBy(() -> orders.ship(order.id(), "BLR")).hasMessageContaining("paid");
     pay(order, "card");
 
-    orders.ship(order.id());
+    orders.ship(order.id(), "BLR");
 
-    assertThat(stock.get(product.id()).onHand()).isEqualTo(3);
-    assertThat(stock.get(product.id()).held()).isZero();
-    assertThatThrownBy(() -> orders.ship(order.id())).isInstanceOf(ShopException.class);
+    assertThat(stock.get(product.id()).stock().get(0).onHand()).isEqualTo(3);
+    assertThat(stock.get(product.id()).getHeld()).isZero();
+    assertThatThrownBy(() -> orders.ship(order.id(), "BLR")).isInstanceOf(ShopException.class);
     assertThatThrownBy(() -> orders.cancel(order.id(), customer))
         .hasMessageContaining("unpaid");
+  }
+
+  @Test
+  void anOrderIsSplitOverWarehousesOnlyWhenItMustBe() {
+    Product product = product(3);
+    stock.change(product.id(), "BOM", 4, "Delivery");
+
+    Order near = order(product, 4);
+    Order split = order(product, 3);
+
+    // Pune is close to Mumbai, so one parcel comes from there and Bengaluru sends the rest.
+    assertThat(near.parcels()).extracting(Order.Parcel::warehouse).containsExactly("BOM");
+    assertThat(split.parcels()).extracting(Order.Parcel::warehouse).containsExactly("BLR");
+    assertThat(stock.get(product.id()).getAvailable()).isZero();
+  }
+
+  @Test
+  void parcelsShipOneByOne() {
+    Product product = product(3);
+    stock.change(product.id(), "BOM", 4, "Delivery");
+    Order order = order(product, 6);
+    pay(order, "card");
+    assertThat(order.parcels()).hasSize(2);
+
+    assertThat(orders.ship(order.id(), "BOM").status()).isEqualTo(OrderStatus.PAID);
+    assertThatThrownBy(() -> orders.ship(order.id(), "BOM")).isInstanceOf(ShopException.class);
+    assertThatThrownBy(() -> payments.refund(order.id())).hasMessageContaining("left");
+    assertThat(orders.ship(order.id(), "BLR").status()).isEqualTo(OrderStatus.SHIPPED);
+  }
+
+  @Test
+  void aRefundReturnsMoneyAndStockOnce() throws Exception {
+    Product product = product(5);
+    Order order = order(product, 2);
+    assertThatThrownBy(() -> payments.refund(order.id())).isInstanceOf(ShopException.class);
+    pay(order, "card");
+
+    List<Boolean> results =
+        together(
+            8,
+            () ->
+                succeeds(
+                    () -> {
+                      payments.refund(order.id());
+                      return null;
+                    }));
+
+    assertThat(results.stream().filter(ok -> ok)).hasSize(1);
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.REFUNDED);
+    assertThat(stock.get(product.id()).getAvailable()).isEqualTo(5);
+  }
+
+  @Test
+  void anInterruptedRefundIsFinished() {
+    Order order = order(product(5), 1);
+    pay(order, "card");
+    gateway.failNext = true;
+    payments.refund(order.id());
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.REFUNDING);
+
+    clock.offset = Duration.ofMinutes(5);
+    payments.finishInterrupted();
+
+    assertThat(reader.get(order.id()).status()).isEqualTo(OrderStatus.REFUNDED);
+    assertThat(gateway.refunds).hasSize(1);
+  }
+
+  @Test
+  void refundingAndShippingAtTheSameMomentHasOneWinner() throws Exception {
+    for (int round = 0; round < 15; round++) {
+      Product product = product(1);
+      Order order = order(product, 1);
+      pay(order, "card");
+      java.util.concurrent.atomic.AtomicInteger turn =
+          new java.util.concurrent.atomic.AtomicInteger();
+
+      List<Boolean> results =
+          together(
+              2,
+              () ->
+                  succeeds(
+                      () -> {
+                        if (turn.getAndIncrement() == 0) {
+                          payments.refund(order.id());
+                        } else {
+                          orders.ship(order.id(), "BLR");
+                        }
+                        return null;
+                      }));
+
+      assertThat(results).containsExactlyInAnyOrder(true, false);
+      assertThat(stock.get(product.id()).getHeld()).isZero();
+    }
   }
 
   @Test
@@ -259,10 +359,10 @@ class ShopTest {
     Product product = product(5);
     Order order = order(product, 2);
 
-    stock.edit(product.id(), "New name", "", 1);
+    stock.edit(product.id(), "New name", "", "Tools", 1);
 
-    assertThat(orders.get(order.id()).totalMinor()).isEqualTo(2 * 49_900);
-    assertThat(orders.get(order.id()).lines().get(0).productName()).isEqualTo(product.name());
+    assertThat(reader.get(order.id()).totalMinor()).isEqualTo(2 * 49_900);
+    assertThat(reader.get(order.id()).lines().get(0).productName()).isEqualTo(product.name());
   }
 
   @Test
@@ -270,11 +370,11 @@ class ShopTest {
     Product product = product(5);
     order(product, 4);
 
-    assertThatThrownBy(() -> stock.change(product.id(), -2, "Broken"))
+    assertThatThrownBy(() -> stock.change(product.id(), "BLR", -2, "Broken"))
         .hasMessageContaining("Only 1");
     assertThatThrownBy(
             () ->
-                db.sql("update products set held = on_hand + 1 where id = ?")
+                db.sql("update stock set held = on_hand + 1 where product_id = ?")
                     .param(product.id())
                     .update())
         .isInstanceOf(DataIntegrityViolationException.class);
@@ -282,12 +382,13 @@ class ShopTest {
 
   private Product product(int quantity) {
     String sku = UUID.randomUUID().toString().substring(0, 23);
-    return stock.add(sku, "Item " + sku, "", 49_900, quantity);
+    Product product = stock.add(sku, "Item " + sku, "", "Tools", 49_900);
+    return quantity == 0 ? product : stock.change(product.id(), "BLR", quantity, "Delivery");
   }
 
   private Order order(Product product, int quantity) {
     return orders.place(
-        customer, UUID.randomUUID().toString(), List.of(new Item(product.id(), quantity)));
+        customer, UUID.randomUUID().toString(), "Pune", List.of(new Item(product.id(), quantity)));
   }
 
   private Void pay(Order order, String method) {
@@ -348,7 +449,17 @@ class ShopTest {
   /** Behaves like a provider that charges and then loses the connection before answering. */
   static class RecordingGateway implements PaymentGateway {
     final Map<String, String> charges = new ConcurrentHashMap<>();
+    final Set<String> refunds = ConcurrentHashMap.newKeySet();
     volatile boolean failNext;
+
+    @Override
+    public void refund(String reference) {
+      refunds.add(reference);
+      if (failNext) {
+        failNext = false;
+        throw new IllegalStateException("connection lost");
+      }
+    }
 
     @Override
     public Result charge(UUID orderId, int attempt, long amountMinor, String method) {
