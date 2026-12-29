@@ -22,3 +22,7 @@ export function put(productId, quantity) {
 
 export const empty = () => localStorage.removeItem(STORE);
 export const count = () => Object.values(basket().lines).reduce((sum, quantity) => sum + quantity, 0);
+
+const CITY = "holdfast.city";
+export const city = () => localStorage.getItem(CITY) ?? "Pune";
+export const deliverTo = (name) => localStorage.setItem(CITY, name);

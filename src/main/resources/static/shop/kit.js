@@ -69,7 +69,7 @@ export function button(text, work, props = {}) {
   return element;
 }
 
-/** `inputs` maps field names to [label, attributes]. Problems appear below their field. */
+/** `inputs` maps field names to [label, attributes, options]. Problems appear below their field. */
 export function form(inputs, action, work, wide) {
   const general = h("p", { class: "wrong", role: "alert" });
   const submit = h("button", { class: "button" }, action);
@@ -95,7 +95,18 @@ export function form(inputs, action, work, wide) {
       } finally { submit.disabled = false; }
     },
   },
-  Object.entries(inputs).map(([name, [label, props = {}]]) => h("label", {}, label, h("input", { name, ...props }))),
+  Object.entries(inputs).map(([name, [label, props = {}, options]]) => h("label", {}, label,
+    options ? h("select", { name, ...props }, options.map(([value, text]) => h("option", { value }, text))) : h("input", { name, ...props }))),
   general, h("div", {}, submit));
+  return element;
+}
+
+/** Opens content on top of the page. The browser handles focus and the Escape key. */
+export function dialog(title, content, props = {}) {
+  const element = h("dialog", { ...props, close: () => element.remove(), click: (event) => event.target === element && element.close() },
+    h("div", { class: "row between" }, h("h2", {}, title), h("button", { type: "button", class: "close", "aria-label": "Close", click: () => element.close() }, "\u00d7")),
+    content);
+  document.body.append(element);
+  element.showModal();
   return element;
 }
