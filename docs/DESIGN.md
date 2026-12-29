@@ -1,48 +1,73 @@
 # Design
 
-## Stock
+## Holding stock
 
-A product has two numbers: `on_hand`, what lies on the shelf, and `held`, the part set aside for orders. What can be sold is the difference.
+A shelf has two numbers: `on_hand`, what lies there, and `held`, the part set aside for orders. What can be sold is the difference.
 
-Holding stock is one statement:
+Placing an order takes three steps in one transaction:
 
-```sql
-update products set held = held + :quantity
-where id = :id and on_hand - held >= :quantity
-```
+1. **Look.** A read without locks turns away buyers of sold-out products. During a flash sale that is nearly everyone, and they never queue.
+2. **Lock.** `select ... for update` locks the shelves of the ordered products in every warehouse.
+3. **Plan and hold.** The planner chooses warehouses from numbers that can no longer change.
 
-PostgreSQL locks the row for the update and checks the condition again if another buyer changed it first. Reading the stock, comparing in Java and then writing would leave a gap in which two people could buy the same item. A check constraint in the database is the second line of defence.
+**Why not one conditional update?** With a single shelf, `update ... where on_hand - held >= :n` is enough. With several warehouses the choice depends on all shelves together, so they have to stand still while it is made.
 
-**Deadlocks.** Two orders with the same products in opposite sequence could wait for each other forever. Products are therefore always locked sorted by id.
+**Deadlocks.** Shelves are always locked sorted by product and warehouse. The job that expires orders locks the shelves of its whole batch at once for the same reason.
 
-**History.** Every change also writes a row to `stock_movements` in the same transaction. After every test, the sum of the movements is compared with the stock.
+**The last line of defence** is a check constraint in the database: `held >= 0 and on_hand >= held`.
+
+**History.** Every change writes a row to `stock_movements` in the same transaction. The tests and the flash sale compare its sum with the stock.
+
+## Choosing warehouses
+
+The goal is as few parcels as possible and, among equally few, the shortest total distance. The planner tries every combination of warehouses, best first, and takes the first that can fill the order.
+
+That is exponential, but only in the number of warehouses: 32 combinations for five and about a thousand for ten. A faster approximation would be harder to trust and explain, for a gain nobody would notice.
 
 ## One order per click
 
-The browser sends an `Idempotency-Key` with each order. The first step of placing an order is to insert that key. If a copy of the request arrives meanwhile, its insert waits for the first transaction, finds the key taken and returns the first order. If the first attempt fails, the key disappears with it and can be used again. Reusing a key for different items is an error.
+The browser sends an `Idempotency-Key` with each order. Inserting that key is the first step. If a copy of the request arrives meanwhile, its insert waits for the first transaction, finds the key taken and returns the first order. If the first attempt fails, the key disappears with it.
 
-## Payments
+## Money
 
-Paying has three steps:
+Payments and refunds have the same three steps:
 
-1. **Claim:** move the order from HELD to PAYING. Only one caller can.
-2. **Charge:** call the provider. No transaction is open, because a slow provider would otherwise tie up database connections.
-3. **Settle:** record PAID, or go back to HELD if declined.
+1. **Claim** the order by moving it to PAYING or REFUNDING. Only one caller can.
+2. **Call** the provider, with no transaction open. A slow provider would otherwise tie up database connections.
+3. **Settle** the result.
 
-If the application stops between the steps, the order stays in PAYING. After two minutes a job repeats the charge with the same order and attempt number. A provider recognizes the repeated pair and returns the first result instead of charging again. A new try after a declined card gets a new attempt number.
+If the application stops in between, a job repeats the call with the same reference, and the provider returns the first result. An order in PAYING can't expire, so its stock can't be sold while its payment is unclear.
 
-An order in PAYING can't expire, so its stock can't be sold to someone else while its payment is unclear.
+A refund and a shipment both lock the order first. A parcel can't leave while the order is being refunded, and the other way round.
 
-## Background jobs
+## Events
 
-Expiring orders and finishing payments both select their rows with `for update skip locked`. Several servers can run the same job: each takes different rows, and none waits.
+Writing to the database and to Kafka are two separate things, and either can fail alone. Events are therefore first written to an `outbox` table, in the transaction that caused them. A relay sends them afterwards.
+
+- **Nothing is lost.** An event is marked as sent only after the broker confirmed it.
+- **Nothing counts twice.** After a crash an event may be sent again. Each handler records the ids it has handled, in the same transaction as its work.
+- **Nothing blocks.** An event that keeps failing is set aside in `failed_events` with its error.
+- **Order is kept.** One relay sends at a time, guarded by an advisory lock, and events of one order share a Kafka partition.
+
+**What Kafka is for here.** Two consumers need different things. Sales figures must be updated once, by any server. Open browsers must be told by the server they are connected to, so every server needs every event. Consumer groups give exactly that. With a single server neither matters, so the default hands events over directly and the demo needs no broker.
+
+## Live pages
+
+Browsers receive server-sent events. WebSockets would allow messages in both directions, which nothing here needs.
+
+Changes are collected and sent about three times per second, because a flash sale can change one product a thousand times per second. Every connection has its own queue and virtual thread. A slow browser fills its queue and is disconnected, and it reconnects by itself.
+
+## Sales figures
+
+The control room reads small tables that the events keep up to date. Counting orders on every refresh would get slower with every order and would compete with the checkout.
 
 ## Sign-in
 
-The shop is a web page on the same address as the API, so a session cookie that scripts can't read is simpler and safer than keeping tokens in the browser. Cookies need protection against forged requests from other sites, which is what the `XSRF-TOKEN` pair is for. The session id changes at sign-in.
+The shop and the API share an address, so a session cookie that scripts can't read is simpler and safer than tokens in the browser. The `XSRF-TOKEN` pair protects against forged requests from other sites. Attempts are limited per email and counted before the password is checked, so parallel guesses gain nothing.
 
 ## Not used, on purpose
 
-- **Kafka:** one application with one database has nobody to send events to.
-- **Redis:** stock must be exact at every moment, so a cached copy would only get in the way.
-- **An ORM:** the important parts are a handful of precise SQL statements, and they are easier to check when they are visible.
+- **Redis.** Stock must be exact at every moment, so a cached copy would only get in the way.
+- **Microservices.** Holding stock and placing an order belong in one transaction. Splitting them would replace a guarantee with a protocol. The packages are separated so that a part could move out later.
+- **An ORM.** The important parts are a handful of precise SQL statements, and they are easier to check when they are visible.
+- **A JavaScript framework.** The pages are small, and without a build step anyone can open the files and read them.
