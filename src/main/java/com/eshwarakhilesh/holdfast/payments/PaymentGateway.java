@@ -19,4 +19,11 @@ public interface PaymentGateway {
    * @throws RuntimeException if the outcome is unknown, for example after a timeout
    */
   Result charge(UUID orderId, int attempt, long amountMinor, String method);
+
+  /**
+   * Pays a charge back in full. Calling this again with the same reference must not pay twice.
+   *
+   * @throws RuntimeException if the outcome is unknown
+   */
+  void refund(String reference);
 }

@@ -32,25 +32,27 @@ class ProductController {
           String name,
       @NotNull(message = "Enter a description") @Size(max = 1000, message = "This is too long")
           String description,
+      @NotBlank(message = "Enter a category") @Size(max = 40, message = "This is too long")
+          String category,
       @NotNull(message = "Enter a price")
           @Min(value = 1, message = "The price must be above zero")
           @Max(value = 1_000_000_000, message = "This price is too high")
-          Long priceMinor,
-      @Min(value = 0, message = "This can't be negative")
-          @Max(value = 1_000_000, message = "This is too much")
-          int quantity) {}
+          Long priceMinor) {}
 
   record ProductDetails(
       @NotBlank(message = "Enter a name") @Size(max = 120, message = "This is too long")
           String name,
       @NotNull(message = "Enter a description") @Size(max = 1000, message = "This is too long")
           String description,
+      @NotBlank(message = "Enter a category") @Size(max = 40, message = "This is too long")
+          String category,
       @NotNull(message = "Enter a price")
           @Min(value = 1, message = "The price must be above zero")
           @Max(value = 1_000_000_000, message = "This price is too high")
           Long priceMinor) {}
 
   record StockChange(
+      @NotNull(message = "Choose a warehouse") String warehouse,
       @Min(value = -1_000_000, message = "This is too much")
           @Max(value = 1_000_000, message = "This is too much")
           int difference,
@@ -65,9 +67,18 @@ class ProductController {
   @GetMapping("/api/products")
   PageOf<Product> list(
       @RequestParam(defaultValue = "") String search,
+      @RequestParam(defaultValue = "") String category,
+      @RequestParam(defaultValue = "false") boolean inStock,
+      @RequestParam(defaultValue = "NAME") StockService.Sort sort,
       @RequestParam(defaultValue = "0") int page,
       @RequestParam(defaultValue = "24") int size) {
-    return stock.list(search, new PageRequest(page, size));
+    return stock.list(
+        new StockService.Filter(search, category, inStock, sort), new PageRequest(page, size));
+  }
+
+  @GetMapping("/api/categories")
+  List<String> categories() {
+    return stock.categories();
   }
 
   @GetMapping("/api/products/{id}")
@@ -79,12 +90,13 @@ class ProductController {
   @ResponseStatus(HttpStatus.CREATED)
   Product add(@Valid @RequestBody NewProduct body) {
     return stock.add(
-        body.sku(), body.name(), body.description(), body.priceMinor(), body.quantity());
+        body.sku(), body.name(), body.description(), body.category(), body.priceMinor());
   }
 
   @PutMapping("/api/admin/products/{id}")
   Product edit(@PathVariable UUID id, @Valid @RequestBody ProductDetails body) {
-    return stock.edit(id, body.name(), body.description(), body.priceMinor());
+    return stock.edit(
+        id, body.name(), body.description(), body.category(), body.priceMinor());
   }
 
   @PostMapping("/api/admin/products/{id}/stock")
@@ -92,7 +104,7 @@ class ProductController {
     if (body.difference() == 0) {
       throw new ShopException(HttpStatus.UNPROCESSABLE_CONTENT, "Enter how many to add or remove");
     }
-    return stock.change(id, body.difference(), body.note());
+    return stock.change(id, body.warehouse(), body.difference(), body.note());
   }
 
   @GetMapping("/api/admin/products/{id}/movements")

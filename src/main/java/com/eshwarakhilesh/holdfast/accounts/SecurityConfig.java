@@ -1,5 +1,6 @@
 package com.eshwarakhilesh.holdfast.accounts;
 
+import jakarta.servlet.DispatcherType;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -46,9 +47,17 @@ class SecurityConfig {
         .authorizeHttpRequests(
             requests ->
                 requests
-                    .requestMatchers("/api/admin/**")
+                    // Live connections end with a second, internal dispatch of a checked request.
+                    .dispatcherTypeMatchers(DispatcherType.ASYNC)
+                    .permitAll()
+                    .requestMatchers("/api/admin/**", "/actuator/prometheus")
                     .hasRole("ADMIN")
-                    .requestMatchers(HttpMethod.GET, "/api/products/**")
+                    .requestMatchers(
+                        HttpMethod.GET,
+                        "/api/products/**",
+                        "/api/categories",
+                        "/api/places",
+                        "/api/live")
                     .permitAll()
                     .requestMatchers(HttpMethod.POST, "/api/accounts", "/api/session")
                     .permitAll()

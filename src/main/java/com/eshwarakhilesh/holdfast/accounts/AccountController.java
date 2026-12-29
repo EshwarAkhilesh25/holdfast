@@ -40,14 +40,17 @@ class AccountController {
   record Me(String email, String name, boolean admin) {}
 
   private final AccountService accounts;
+  private final SignInLimit limit;
   private final AuthenticationManager authentication;
   private final SecurityContextRepository contexts;
 
   AccountController(
       AccountService accounts,
+      SignInLimit limit,
       AuthenticationManager authentication,
       SecurityContextRepository contexts) {
     this.accounts = accounts;
+    this.limit = limit;
     this.authentication = authentication;
     this.contexts = contexts;
   }
@@ -67,9 +70,11 @@ class AccountController {
       @Valid @RequestBody Credentials body,
       HttpServletRequest request,
       HttpServletResponse response) {
+    limit.count(body.email());
     Authentication result =
         authentication.authenticate(
             UsernamePasswordAuthenticationToken.unauthenticated(body.email(), body.password()));
+    limit.reset(body.email());
     // A new session id at sign-in, so an id planted earlier in the browser is worthless.
     if (request.getSession(false) != null) {
       request.changeSessionId();

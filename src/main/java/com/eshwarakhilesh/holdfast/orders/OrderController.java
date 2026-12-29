@@ -27,6 +27,7 @@ import com.eshwarakhilesh.holdfast.shared.ShopException;
 @RestController
 class OrderController {
   record NewOrder(
+      @NotNull(message = "Choose a city") String city,
       @NotEmpty(message = "The basket is empty")
           @Size(max = 50, message = "An order can have at most 50 products")
           List<@Valid @NotNull NewLine> lines) {}
@@ -40,10 +41,12 @@ class OrderController {
   record Payment(@NotNull(message = "Choose how to pay") @Size(max = 50) String method) {}
 
   private final OrderService orders;
+  private final OrderReader reader;
   private final PaymentService payments;
 
-  OrderController(OrderService orders, PaymentService payments) {
+  OrderController(OrderService orders, OrderReader reader, PaymentService payments) {
     this.orders = orders;
+    this.reader = reader;
     this.payments = payments;
   }
 
@@ -60,6 +63,7 @@ class OrderController {
     return orders.place(
         user.id(),
         key,
+        body.city(),
         body.lines().stream()
             .map(line -> new OrderService.Item(line.productId(), line.quantity()))
             .toList());
@@ -70,12 +74,12 @@ class OrderController {
       @RequestParam(defaultValue = "0") int page,
       @RequestParam(defaultValue = "20") int size,
       @AuthenticationPrincipal SignedIn user) {
-    return orders.listOwn(user.id(), new PageRequest(page, size));
+    return reader.listOwn(user.id(), new PageRequest(page, size));
   }
 
   @GetMapping("/api/orders/{id}")
   Order get(@PathVariable UUID id, @AuthenticationPrincipal SignedIn user) {
-    return orders.getOwn(id, user.id());
+    return reader.getOwn(id, user.id());
   }
 
   @PostMapping("/api/orders/{id}/payment")
@@ -83,9 +87,9 @@ class OrderController {
       @PathVariable UUID id,
       @Valid @RequestBody Payment body,
       @AuthenticationPrincipal SignedIn user) {
-    orders.getOwn(id, user.id());
+    reader.getOwn(id, user.id());
     payments.pay(id, body.method());
-    return orders.get(id);
+    return reader.get(id);
   }
 
   @PostMapping("/api/orders/{id}/cancellation")
@@ -93,16 +97,23 @@ class OrderController {
     return orders.cancel(id, user.id());
   }
 
+  @PostMapping("/api/orders/{id}/refund")
+  Order refund(@PathVariable UUID id, @AuthenticationPrincipal SignedIn user) {
+    reader.getOwn(id, user.id());
+    payments.refund(id);
+    return reader.get(id);
+  }
+
   @GetMapping("/api/admin/orders")
   PageOf<Order> listAll(
       @RequestParam(required = false) OrderStatus status,
       @RequestParam(defaultValue = "0") int page,
       @RequestParam(defaultValue = "20") int size) {
-    return orders.listAll(status, new PageRequest(page, size));
+    return reader.listAll(status, new PageRequest(page, size));
   }
 
-  @PostMapping("/api/admin/orders/{id}/shipment")
-  Order ship(@PathVariable UUID id) {
-    return orders.ship(id);
+  @PostMapping("/api/admin/orders/{id}/parcels/{warehouse}/shipment")
+  Order ship(@PathVariable UUID id, @PathVariable String warehouse) {
+    return orders.ship(id, warehouse);
   }
 }

@@ -18,4 +18,7 @@ class SimulatedGateway implements PaymentGateway {
     return new Result(
         "sim_" + UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)));
   }
+
+  @Override
+  public void refund(String reference) {}
 }

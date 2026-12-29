@@ -1,5 +1,6 @@
 package com.eshwarakhilesh.holdfast.payments;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -9,114 +10,183 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import com.eshwarakhilesh.holdfast.HoldfastProperties;
+import com.eshwarakhilesh.holdfast.orders.OrderService;
 import com.eshwarakhilesh.holdfast.shared.ShopException;
 
 /**
- * Pays for orders in three separate steps: claim the order, call the provider, record the result.
+ * Takes and returns money in three separate steps: claim the order, call the provider, record the
+ * result.
  *
  * <p>No database transaction is open during the call, because a slow provider would otherwise hold
- * locks and connections. If the application stops between the steps, the order stays in PAYING and
- * {@link #finishInterrupted} repeats the call with the same attempt number, which cannot charge
- * twice.
+ * locks and connections. If the application stops between the steps, the order stays in PAYING or
+ * REFUNDING and {@link #finishInterrupted} repeats the call, which cannot move money twice.
  */
 @Service
 public class PaymentService {
   private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
 
-  private record Attempt(UUID id, int paymentAttempt, long totalMinor, String paymentMethod) {}
+  private record Call(
+      UUID id,
+      String status,
+      int paymentAttempt,
+      long totalMinor,
+      String paymentMethod,
+      String paymentReference) {}
+
+  private static final String CALL =
+      "returning id, status, payment_attempt, total_minor, payment_method, payment_reference";
 
   private final JdbcClient db;
   private final PaymentGateway gateway;
+  private final OrderService orders;
   private final HoldfastProperties properties;
   private final Clock clock;
+  private final TransactionTemplate transaction;
+  private final MeterRegistry metrics;
 
   PaymentService(
-      JdbcClient db, PaymentGateway gateway, HoldfastProperties properties, Clock clock) {
+      JdbcClient db,
+      PaymentGateway gateway,
+      OrderService orders,
+      HoldfastProperties properties,
+      Clock clock,
+      PlatformTransactionManager transactions,
+      MeterRegistry metrics) {
     this.db = db;
     this.gateway = gateway;
+    this.orders = orders;
     this.properties = properties;
     this.clock = clock;
+    this.transaction = new TransactionTemplate(transactions);
+    this.metrics = metrics;
   }
 
   /** Afterwards the order is PAID, or still PAYING if the provider gave no answer. */
   public void pay(UUID orderId, String method) {
-    Attempt attempt =
+    Call call =
         db.sql(
                 """
                 update orders
                 set status = 'PAYING', payment_attempt = payment_attempt + 1,
-                  payment_method = :method, payment_started_at = :now
+                  payment_method = :method, provider_called_at = :now
                 where id = :id and status = 'HELD' and held_until > :now
-                returning id, payment_attempt, total_minor, payment_method
-                """)
+                """
+                    + CALL)
             .param("id", orderId)
             .param("method", method)
             .param("now", OffsetDateTime.now(clock))
-            .query(Attempt.class)
+            .query(Call.class)
             .optional()
             .orElseThrow(
                 () -> ShopException.conflict("This order can't be paid any more. Reload the page"));
-    PaymentGateway.Result result;
+    boolean accepted;
     try {
-      result = charge(attempt);
+      accepted = charge(call);
     } catch (RuntimeException e) {
       log.warn("No answer for payment of order {}, it will be repeated", orderId, e);
       return;
     }
-    settle(attempt, result);
-    if (!result.accepted()) {
+    if (!accepted) {
       throw new ShopException(
           HttpStatus.PAYMENT_REQUIRED, "The payment was declined. Try another way to pay");
     }
   }
 
-  /** Repeats payments whose outcome was never recorded. Returns how many were settled. */
+  /** Afterwards the order is REFUNDED, or still REFUNDING if the provider gave no answer. */
+  public void refund(UUID orderId) {
+    orders.startRefund(orderId);
+    String reference =
+        db.sql("select payment_reference from orders where id = :id")
+            .param("id", orderId)
+            .query(String.class)
+            .single();
+    try {
+      payBack(orderId, reference);
+    } catch (RuntimeException e) {
+      log.warn("No answer for refund of order {}, it will be repeated", orderId, e);
+    }
+  }
+
+  /** Repeats calls whose outcome was never recorded. Returns how many were settled. */
   public int finishInterrupted() {
     OffsetDateTime now = OffsetDateTime.now(clock);
-    // Moving the start time forward claims the payment, so another server does not take it too.
-    List<Attempt> interrupted =
+    // Moving the time forward claims the call, so another server does not repeat it too.
+    List<Call> interrupted =
         db.sql(
                 """
-                update orders set payment_started_at = :now
+                update orders set provider_called_at = :now
                 where id in (
                   select id from orders
-                  where status = 'PAYING' and payment_started_at <= :before
-                  order by payment_started_at limit 20
+                  where status in ('PAYING', 'REFUNDING') and provider_called_at <= :before
+                  order by provider_called_at limit 20
                   for update skip locked)
-                returning id, payment_attempt, total_minor, payment_method
-                """)
+                """
+                    + CALL)
             .param("now", now)
             .param("before", now.minus(properties.paymentTimeout()))
-            .query(Attempt.class)
+            .query(Call.class)
             .list();
     int settled = 0;
-    for (Attempt attempt : interrupted) {
+    for (Call call : interrupted) {
       try {
-        settle(attempt, charge(attempt));
+        if (call.status().equals("PAYING")) {
+          charge(call);
+        } else {
+          payBack(call.id(), call.paymentReference());
+        }
         settled++;
       } catch (RuntimeException e) {
-        log.warn("Still no answer for payment of order {}", attempt.id(), e);
+        log.warn("Still no answer from the provider for order {}", call.id(), e);
       }
     }
     return settled;
   }
 
-  private PaymentGateway.Result charge(Attempt attempt) {
-    return gateway.charge(
-        attempt.id(), attempt.paymentAttempt(), attempt.totalMinor(), attempt.paymentMethod());
+  private boolean charge(Call call) {
+    PaymentGateway.Result result =
+        gateway.charge(
+            call.id(), call.paymentAttempt(), call.totalMinor(), call.paymentMethod());
+    transaction.executeWithoutResult(
+        status -> {
+          int changed =
+              db.sql(
+                      """
+                      update orders set status = :status, payment_reference = :reference
+                      where id = :id and status = 'PAYING' and payment_attempt = :attempt
+                      """)
+                  .param("status", result.accepted() ? "PAID" : "HELD")
+                  .param("reference", result.reference(), java.sql.Types.VARCHAR)
+                  .param("id", call.id())
+                  .param("attempt", call.paymentAttempt())
+                  .update();
+          if (changed == 1 && result.accepted()) {
+            orders.announce("order.paid", call.id());
+          }
+        });
+    metrics
+        .counter("holdfast.payments", "result", result.accepted() ? "accepted" : "declined")
+        .increment();
+    return result.accepted();
   }
 
-  private void settle(Attempt attempt, PaymentGateway.Result result) {
-    db.sql(
-            """
-            update orders set status = :status, payment_reference = :reference
-            where id = :id and status = 'PAYING' and payment_attempt = :attempt
-            """)
-        .param("status", result.accepted() ? "PAID" : "HELD")
-        .param("reference", result.reference(), java.sql.Types.VARCHAR)
-        .param("id", attempt.id())
-        .param("attempt", attempt.paymentAttempt())
-        .update();
+  private void payBack(UUID orderId, String reference) {
+    gateway.refund(reference);
+    transaction.executeWithoutResult(
+        status -> {
+          int changed =
+              db.sql(
+                      """
+                      update orders set status = 'REFUNDED'
+                      where id = :id and status = 'REFUNDING'
+                      """)
+                  .param("id", orderId)
+                  .update();
+          if (changed == 1) {
+            orders.announce("order.refunded", orderId);
+          }
+        });
   }
 }
